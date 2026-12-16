@@ -245,42 +245,49 @@ def junction_background(lengths_5to3):
 def add_ujc_positions(sites, reads, n_bins=METAGENE_BINS, max_dist=100):
     '''
     Returns 3 tables:
-    - Sites with added columns (tx_pos: pos fron 5' in UJC, ujc_length, rel_pos: relative position
-    from 0 (5' end) to 100 (3' end), dist_3p, dist_junction and junction_side)
-    -Coverage (for each sample and stretch of 1/n_bins of rel_pos, what fraction of reads covers it)
-    - Background: For each sample and distance from -100 to 100, how many possible exonic positions are there
+    - Sites with added columns (tx_pos: pos from 5' in UJC, ujc_length, rel_pos: relative position
+      from 0 (5' end) to 100 (3' end), dist_3p, dist_junction and junction_side)
+    - Coverage (for each sample and stretch of 1/n_bins of rel_pos, what fraction of reads of multiexonic
+      UJCs covers it)
+    - Background: for each sample and distance from -100 to 100, how many possible exonic positions are there
+    The model of a UJC goes from the first start to the last end of its reads. A monoexon UJC named after a
+    reference transcript can join fragments of different exons, so its model can span an intron (issue 1 of
+    the review of PR #646): its sites get positions, but the metagene and the distance to the 3' end leave
+    them out, and they are not part of the coverage
     '''
     sites = sites.reset_index(drop=True).copy()
     tx_all = np.full(len(sites), -1)
     length_all = np.full(len(sites), -1)
     dist_all = np.full(len(sites), np.nan)
     coverage, background = [], []
-    # For each sample 
+    # For each sample
     for sampleID, s_reads in reads.groupby("sampleID"):
-        
         s_rows = np.flatnonzero((sites["sampleID"] == sampleID).to_numpy())
         site_groups = sites.iloc[s_rows].groupby("jxnHash").indices
         site_pos = sites["mod_pos"].to_numpy()[s_rows]
         r_start, r_end = s_reads["read_start"].to_numpy(), s_reads["read_end"].to_numpy()
         r_strand, r_jxn = s_reads["strand"].to_numpy(), s_reads["jxn_string"].to_numpy()
         cov_diff = np.zeros(n_bins + 1)
+        n_multiexon = 0  # reads of multiexonic UJCs, the ones in the coverage (issue 1)
         down_lengths, up_lengths = [], []
-        # For each exon 
+        # For each UJC
         for jxn, r_idx in s_reads.groupby("jxnHash").indices.items():
-            
             strand = r_strand[r_idx[0]]
             ex_starts, ex_ends = exon_model(r_jxn[r_idx[0]], r_start[r_idx].min(), r_end[r_idx].max())
             lengths = ex_ends - ex_starts + 1
             lengths_5to3 = lengths if strand == "+" else lengths[::-1]
 
-            # Read coverage along the UJC, as +1/-1 at the bins where each read starts/ends
-            t1, _, total = to_ujc_coords(r_start[r_idx], ex_starts, ex_ends, strand)
-            t2, _, _ = to_ujc_coords(r_end[r_idx], ex_starts, ex_ends, strand)
-            scale = n_bins / max(total, 1)
-            b5 = (np.minimum(t1, t2) * scale).astype(int).clip(0, n_bins - 1)
-            b3 = (np.maximum(t1, t2) * scale).astype(int).clip(0, n_bins - 1)
-            np.add.at(cov_diff, b5, 1)
-            np.add.at(cov_diff, b3 + 1, -1)
+            # Read coverage along the UJC, as +1/-1 at the bins where each read starts/ends.
+            # Multiexonic UJCs only: the model of a monoexon UJC can span an intron (issue 1)
+            if len(lengths) > 1:
+                t1, _, total = to_ujc_coords(r_start[r_idx], ex_starts, ex_ends, strand)
+                t2, _, _ = to_ujc_coords(r_end[r_idx], ex_starts, ex_ends, strand)
+                scale = n_bins / max(total, 1)
+                b5 = (np.minimum(t1, t2) * scale).astype(int).clip(0, n_bins - 1)
+                b3 = (np.maximum(t1, t2) * scale).astype(int).clip(0, n_bins - 1)
+                np.add.at(cov_diff, b5, 1)
+                np.add.at(cov_diff, b3 + 1, -1)
+                n_multiexon += len(r_idx)
 
             if jxn not in site_groups:
                 continue
@@ -295,7 +302,7 @@ def add_ujc_positions(sites, reads, n_bins=METAGENE_BINS, max_dist=100):
 
         coverage.append(pd.DataFrame({"sampleID": sampleID,
                                       "rel_pos": (np.arange(n_bins) + 0.5) * 100 / n_bins,
-                                      "read_fraction": np.cumsum(cov_diff)[:n_bins] / len(s_reads)}))
+                                      "read_fraction": np.cumsum(cov_diff)[:n_bins] / max(n_multiexon, 1)}))
         # Positions at distance d: stretches of length >= d, counted with a reverse cumulative sum
         dists = np.arange(1, max_dist + 1)
         n_down = np.bincount(np.minimum(np.asarray(down_lengths, dtype=int), max_dist),
@@ -408,11 +415,15 @@ def plot_metagene(sites, coverage, modtypes, n_bins=METAGENE_BINS, min_cov=10, m
     fig.tight_layout()
     return fig
 
-def plot_dist_3p(sites, modtypes, max_nt=3000, bin_nt=100, min_cov=10, min_mod=1, palette=None):
+def plot_dist_3p(sites, modtypes, max_nt=3000, bin_nt=100, min_cov=10, 
+                 min_mod=1, multiexon_only=False, palette=None):
     '''Sites by distance to the 3' end of their UJC: number of sites and mean occupancy per bin.
     More stable than rel_pos in direct RNA, where the 3' ends of the reads vary much less than the 5' ends.
     palette: colour per modification type'''
     data = sites[(sites["dist_3p"] >= 0) & (sites["dist_3p"] < max_nt)]
+    if multiexon_only:
+        # Monoexon UJCs named after a transcript can join fragments of different exons (issue 1)
+        data = data[data["exons"] > 1]
     data = data.assign(bin_nt=(data["dist_3p"] // bin_nt) * bin_nt + bin_nt / 2)
     hue_order = [mod for mod in modtypes if mod in data["mod_type"].unique()]
     samples = data["sampleID"].unique()
@@ -432,7 +443,7 @@ def plot_dist_3p(sites, modtypes, max_nt=3000, bin_nt=100, min_cov=10, min_mod=1
         axes[1, col].set_ylabel(f"Mean occupancy (n_cov ≥ {min_cov}, n_mod ≥ {min_mod})")
         axes[1, col].set_xlabel("nt from the 3' end of the UJC")
         axes[1, col].invert_xaxis()
-    fig.suptitle("Modifications by distance to the 3' end")
+    fig.suptitle("Modifications by distance to the 3' end" + (" (multiexonic UJCs)" if multiexon_only else ""))
     fig.tight_layout()
     return fig
 
@@ -527,9 +538,9 @@ def run_mods_plots(design_file, out_dir, prefix, args, min_cov=20, min_mod=2):
                                                              min_mod=min_mod, metric="occupancy", smooth=9,
                                                              palette=sample_palette)),
         ("metagene", lambda: plot_metagene(sites_pos, coverage, modtypes, min_cov=min_cov, min_mod=min_mod,
-                                           palette=mod_palette)),
+                                           multiexon_only=True, palette=mod_palette)),
         ("distance to 3' end", lambda: plot_dist_3p(sites_pos, modtypes, min_cov=min_cov, min_mod=min_mod,
-                                                    palette=mod_palette)),
+                                                    multiexon_only=True, palette=mod_palette)),
         # F. Between samples (skipped with one sample)
         ("correlation between samples", lambda: plot_sample_correlation(sites_pos, reads, modtypes=modtypes, min_cov=min_cov))
     ]

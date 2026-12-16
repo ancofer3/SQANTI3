@@ -39,7 +39,8 @@ class TestAddUjcPositions:
         assert placed["dist_3p"].tolist() == [90]
         assert placed["dist_junction"].tolist() == [10]
 
-    @pytest.mark.xfail(reason="PR #646 issue 1: monoexon reads of different exons are joined")
+    @pytest.mark.xfail(reason="PR #646 issue 1, pending: monoexon reads of a UJC should be grouped by overlap; "
+                              "meanwhile the metagene and the distance to the 3' end leave monoexon UJCs out")
     def test_monoexon_reads_of_different_exons_share_a_hash(self):
         """Monoexon reads assigned to a reference transcript are named after the transcript, so
         fragments in different exons share a UJC. A site must not be placed on an exon that spans
