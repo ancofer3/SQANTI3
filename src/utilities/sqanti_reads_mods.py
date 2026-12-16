@@ -1,9 +1,10 @@
 import sys
-import pysam
+import csv
 import os
 import glob
 import pandas as pd
 import numpy as np
+import pysam
 from src.commands import MINIMAP2_MODS_CMD, run_command
 from src.helpers import get_corr_filenames
 
@@ -28,10 +29,10 @@ mod_lookup = {
     "2'-O-methyluridine": "2OmeU","T+19227": "2OmeU","19227": "2OmeU"
     }
 
-CHEBI_to_acc = {"m":"m5C","a":"m6A", "19228":"2OmeC", 
+CHEBI_to_acc = {"m":"m5C","27551": "m5C","a":"m6A","21891": "m6A", "19228":"2OmeC", 
                  "17802":"pseU","19227":"2OmeU", "17596":"inosine" , 
                  "69426":"2OmeA", "19229":"2OmeG"}
-acc_to_CHEBI = {v: k for k, v in CHEBI_to_acc.items()}
+
 
 def lookup_mods(args):
     # Function for mod_types parsing
@@ -49,13 +50,15 @@ def lookup_mods(args):
 def validate_MODS(args,reads_logger):
     len_probs = len(args.MODPROB)
     len_mods = len(args.MODTYPES)
+    max_prob = convert_prob(255)
+    for i in args.MODPROB:
+        if i < 0.5 or i > max_prob:
+            reads_logger.error(f"[ERROR] The probabilities have to be a number between 0.5 and {max_prob:.3f} "
+                               "(the highest value a modification call can have)")
+            sys.exit(-1)
     if len_probs != 1 and len_probs != len_mods:
         reads_logger.error(f"[ERROR] The length of the probabilities vector must be equal to the number of modification types or 1 (global probability).")
         sys.exit(-1)
-    for i in args.MODPROB:
-        if i < 0.5 or i > 1:
-            reads_logger.error("[ERROR] The probabilities have to be a number between 0.5 and 1")
-            sys.exit(-1)
     if args.MODTYPES == []:
         reads_logger.warning("[WARNING] No modification types given. Every modifications in the uBAMs will be included")
     if args.sqanti_dirs:
@@ -102,7 +105,7 @@ def check_uBAM(path, reads_logger,n=1000):
             # for every modification found in the read, we check if it's in our dictionary and add it to the set of found modifications
             for base, strand, code in mods:
                 key =f"{base}+{code}"
-                name = mod_lookup.get(key, None)
+                name = CHEBI_to_acc.get(str(code), None)
                 if name:
                     types_found.add(name)
                 else:
@@ -244,63 +247,67 @@ def process_read(read,args,reads_logger):
         return None
     # We create the row with the read id, start, end, ... and a list for each mod with pos and probs 
     row = new_row(read_id, read, args)
-    # We will have to convert read pos to genomic 
-    aligned_pairs = read.get_aligned_pairs(matches_only=True)
-    read_to_genomic = {read_pos: ref_pos for read_pos, ref_pos in aligned_pairs}
-    # For every mod (canonical base, strand, CHEBI code) with its [(pos,qual),...] list
-    for tupla, probs_list in mods.items():
-        valid_mods = [] # mods that pass the probability threshold
-        base, strand, code = tupla
-        code = str(code) # because CHEBI codes are interpreted as integers 
-        if CHEBI_to_acc.get(code) not in args.MODTYPES:
+    # First pass, in read coordinates: the calls of each requested type that pass its threshold.
+    # Most reads have none and return here, before the costly table of aligned positions
+    passed = {}
+    for (base, strand, code), probs_list in mods.items():
+        mod_name = CHEBI_to_acc.get(str(code))  # numeric codes come as integers
+        if mod_name not in args.MODTYPES:
             continue
-        mod_name = CHEBI_to_acc.get(code)
-        prob_lim = args.MODTOTHRESH.get(mod_name)
-        # For each position we check that the probability is above the threshold
+        prob_lim = args.MODTOTHRESH[mod_name]
+        calls = []
         for pos, prob in probs_list:
-            pos = read_to_genomic.get(pos,None) # convert to genomic position
-            if pos is not None:
-                pos = pos + 1 # convert to 1-based
-                prob = convert_prob(prob)
-                if prob >= prob_lim:
-                    valid_mods.append((pos, prob))
-        valid_mods.sort(key=lambda x: x[0]) # we make sure list is sorted by position
-        row[f"{mod_name}_probs"] = '_'.join([str(round(prob,3)) for _, prob in valid_mods])
-        row[f"{mod_name}_positions"] = '_'.join([str(pos) for pos, _ in valid_mods])
+            prob = convert_prob(prob)
+            if prob >= prob_lim:
+                calls.append((pos, prob))
+        if calls:
+            passed.setdefault(mod_name, []).extend(calls)
+    if not passed:
+        return row  # the read still counts for the coverage, with n_mod = 0
+    # Second pass: read positions to genomic positions, only for the calls that passed
+    wanted = {pos for calls in passed.values() for pos, _ in calls}
+    read_to_genomic = {read_pos: ref_pos for read_pos, ref_pos in read.get_aligned_pairs(matches_only=True)
+                       if read_pos in wanted}
+    for mod_name, calls in passed.items():
+        # 1-based genomic positions, sorted; calls on insertions or soft clips have no genomic position
+        valid_mods = sorted((read_to_genomic[pos] + 1, prob) for pos, prob in calls if pos in read_to_genomic)
+        row[f"{mod_name}_probs"] = "_".join(str(round(prob, 3)) for _, prob in valid_mods)
+        row[f"{mod_name}_positions"] = "_".join(str(pos) for pos, _ in valid_mods)
         row[f"{mod_name}_n_mod"] = len(valid_mods)
     return row
 
-def gen_mod_tsv(args,file_acc,sampleID, reads_logger):
+def gen_mod_tsv(args, file_acc, sampleID, reads_logger):
     '''
-    Function to extract mod information from the aligned BAM to a TSV
+    Function to extract mod information from the aligned BAM to a TSV, written read by read
     '''
     path_to_bam = os.path.join(args.OUTPUT, file_acc, f"{sampleID}_mods.bam")
-    rows = []
+    out_path = os.path.join(args.OUTPUT, file_acc, f"{sampleID}_modifications.tsv")
+    # The header is always written, so that a sample without reads still gets a table
+    columns = ["isoform", "read_length", "read_start", "read_end", "chrom", "strand"]
+    columns += [f"{mod}_{field}" for mod in args.MODTYPES for field in ("positions", "probs", "n_mod")]
+    n_rows = 0
     n_bad = 0
-    with pysam.AlignmentFile(path_to_bam, "rb", threads=1) as bamfile:
+    with pysam.AlignmentFile(path_to_bam, "rb", threads=1) as bamfile, open(out_path, "w", newline="") as out:
         if not bamfile.check_index():
             reads_logger.error("Error: The BAM file does not have an index (.bai). Aborting.")
             sys.exit(-1)
-        
+        writer = csv.DictWriter(out, fieldnames=columns, delimiter="\t", lineterminator="\n")
+        writer.writeheader()
         for read in bamfile.fetch():
             if read.is_secondary or read.is_supplementary or read.is_unmapped:
                 continue
-            row = process_read(read,args,reads_logger)
+            row = process_read(read, args, reads_logger)
             if row is None:
                 n_bad += 1
                 continue
-            rows.append(row)
-    # Columns are given so that a sample without reads still gets a table with its header
-    columns = ["isoform", "read_length", "read_start", "read_end", "chrom", "strand"]
-    columns += [f"{mod}_{field}" for mod in args.MODTYPES for field in ("positions", "probs", "n_mod")]
-    df = pd.DataFrame(rows, columns=columns)
-    df.to_csv(os.path.join(args.OUTPUT, file_acc, f"{sampleID}_modifications.tsv"), sep="\t", index=False)
-    if not rows:
+            writer.writerow(row)
+            n_rows += 1
+    if not n_rows:
         reads_logger.warning(f"[WARNING] {sampleID}: no mapped reads with modification tags, its modification tables are empty")
     if n_bad:
         reads_logger.warning(f"{sampleID}: {n_bad:,} reads skipped because their MM/ML tags do not match the "
-                             f"sequence ({n_bad / (n_bad + len(rows)):.2%})")
-    return str(os.path.join(args.OUTPUT,file_acc, f"{sampleID}_modifications.tsv"))
+                             f"sequence ({n_bad / (n_bad + n_rows):.2%})")
+    return out_path
 
 def explode_mods(df,args,mod):
     df = df.copy()
@@ -319,7 +326,7 @@ def explode_mods(df,args,mod):
 
 def ujc_mod_sites(args, file_acc, sampleID, reads_logger):
     '''
-    Funtion to collapse modification information to UJC level and adding to classification table
+    Function to collapse modification information to UJC level and adding to classification table
     '''
     # paths 
     tsv_path = os.path.join(args.OUTPUT,file_acc, f"{sampleID}_modifications.tsv")

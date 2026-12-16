@@ -436,29 +436,57 @@ def plot_dist_3p(sites, modtypes, max_nt=3000, bin_nt=100, min_cov=10, min_mod=1
     fig.tight_layout()
     return fig
 
-def plot_sample_correlation(sites, modtypes, min_cov=10):
-    '''Spearman correlation of the occupancy of the sites shared by all samples with n_cov >= min_cov,
-    a heatmap per type. Returns None with less than two samples'''
-    if sites["sampleID"].nunique() < 2:
+def sites_in_all_samples(sites, reads):
+    '''Every site modified in at least one sample, with its coverage, modified reads and occupancy in every
+    sample. A sample that covers the site without modifying it gets n_mod = 0 and occupancy 0 instead of
+    having no row; a sample whose reads do not cover it gets n_cov = 0 and no occupancy (NaN)'''
+    site_cols = ["jxnHash", "mod_type", "mod_pos"]
+    samples = pd.DataFrame({"sampleID": reads["sampleID"].unique()})
+    # One row per candidate site and sample
+    grid = sites[site_cols].drop_duplicates().merge(samples, how="cross")
+    # Sorted read starts and ends of each UJC in each sample, to count the reads covering a position
+    spans = reads.groupby(["sampleID", "jxnHash"]).agg(starts=("read_start", lambda s: sorted(s)),
+                                                       ends=("read_end", lambda s: sorted(s)))
+    grid = grid.join(spans, on=["sampleID", "jxnHash"])
+    has_reads = grid["starts"].notna()
+    grid["n_cov"] = 0
+    # Reads with start <= p minus reads with end < p, as in ujc_mod_sites
+    grid.loc[has_reads, "n_cov"] = [np.searchsorted(st, p, side="right") - np.searchsorted(en, p, side="left")
+                                    for st, en, p in zip(grid.loc[has_reads, "starts"], grid.loc[has_reads, "ends"],
+                                                         grid.loc[has_reads, "mod_pos"])]
+    n_mod = sites.set_index(["sampleID"] + site_cols)["n_mod"]
+    grid = grid.join(n_mod, on=["sampleID"] + site_cols)
+    grid["n_mod"] = grid["n_mod"].fillna(0).astype(int)
+    grid["occupancy"] = grid["n_mod"] / grid["n_cov"].where(grid["n_cov"] > 0)
+    return grid.drop(columns=["starts", "ends"])
+
+def plot_sample_correlation(sites, reads, modtypes, min_cov=10):
+    '''Spearman correlation of the occupancy of the sites modified in at least one sample and covered by
+    at least min_cov reads in all of them (occupancy 0 where covered and unmodified), a heatmap per type.
+    Returns None with less than two samples'''
+    if reads["sampleID"].nunique() < 2:
         reads_logger.info("Only one sample, the correlation between samples needs at least two")
         return None
-    covered = sites[sites["n_cov"] >= min_cov]
-    occ = covered.pivot_table(index=["jxnHash", "mod_type", "mod_pos"], columns="sampleID",
-                              values="occupancy").dropna()
+    site_cols = ["jxnHash", "mod_type", "mod_pos"]
+    full = sites_in_all_samples(sites, reads)
+    # Sites covered in every sample, modified or not
+    covered = full[full.groupby(site_cols)["n_cov"].transform("min") >= min_cov]
+    occ = covered.pivot(index=site_cols, columns="sampleID", values="occupancy")
     mods = [mod for mod in modtypes if mod in occ.index.get_level_values("mod_type")]
     if not mods:
         return None
-    # design order, as in the other figures (samples without covered sites are left out)
-    order = [s for s in sites["sampleID"].unique() if s in occ.columns]
+    # We keep the order of the design
+    order = [s for s in reads["sampleID"].unique() if s in occ.columns]
     fig, axes = _panel_grid(len(mods), width=4.5, height=4)
     for ax, mod in zip(axes, mods):
+        # We filter the occupancy table to the sites of the mod type and compute the correlation between samples
         data = occ.xs(mod, level="mod_type")
         sns.heatmap(data.corr(method="spearman").loc[order, order], vmin=0, vmax=1, annot=True, fmt=".2f",
                     cmap=conesa_cmap("warm"), ax=ax)
-        ax.set_title(f"{mod} ({len(data):,} shared sites)")
+        ax.set_title(f"{mod} ({len(data):,} sites)")
         ax.set_xlabel("")
         ax.set_ylabel("")
-    fig.suptitle(f"Occupancy correlation between samples (n_cov ≥ {min_cov} in all)")
+    fig.suptitle(f"Occupancy correlation between samples")
     fig.tight_layout()
     return fig
 
@@ -503,7 +531,7 @@ def run_mods_plots(design_file, out_dir, prefix, args, min_cov=20, min_mod=2):
         ("distance to 3' end", lambda: plot_dist_3p(sites_pos, modtypes, min_cov=min_cov, min_mod=min_mod,
                                                     palette=mod_palette)),
         # F. Between samples (skipped with one sample)
-        ("correlation between samples", lambda: plot_sample_correlation(sites_pos, min_cov=min_cov, modtypes=modtypes))
+        ("correlation between samples", lambda: plot_sample_correlation(sites_pos, reads, modtypes=modtypes, min_cov=min_cov))
     ]
     pdf_path = os.path.join(out_dir, f"{prefix}_mods_plots.pdf")
     with PdfPages(pdf_path) as pdf:

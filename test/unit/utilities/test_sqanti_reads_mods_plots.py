@@ -2,6 +2,9 @@ import os
 import sys
 from types import SimpleNamespace
 
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import pandas as pd
 import pytest
 
@@ -9,7 +12,9 @@ main_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
 sys.path.insert(0, main_path)
 
 from src.utilities import sqanti_reads_mods_plots as mods_plots
-from src.utilities.sqanti_reads_mods_plots import add_ujc_positions, run_mods_plots
+from src.utilities.sqanti_reads_mods_plots import (
+    add_ujc_positions, plot_sample_correlation, run_mods_plots, sites_in_all_samples
+)
 
 
 def reads_table(rows):
@@ -47,6 +52,93 @@ class TestAddUjcPositions:
         # 1000 nt is the longest read; a larger model means the two fragments were joined
         assert placed["ujc_length"].iloc[0] <= 1000
         assert placed["dist_3p"].iloc[0] <= 499
+
+
+def coverage_reads(rows):
+    """Reads with the columns sites_in_all_samples needs: sampleID, isoform, read_start, read_end, jxnHash."""
+    return pd.DataFrame(rows, columns=["sampleID", "isoform", "read_start", "read_end", "jxnHash"])
+
+
+def modified_sites(rows):
+    """Rows of the sites tables of several samples: sampleID, jxnHash, mod_type, mod_pos, n_mod."""
+    return pd.DataFrame(rows, columns=["sampleID", "jxnHash", "mod_type", "mod_pos", "n_mod"])
+
+
+class TestSitesInAllSamples:
+    """Test suite for sites_in_all_samples (issue 2 of the review of PR #646)."""
+
+    def test_covered_unmodified_site_gets_occupancy_zero(self):
+        """Position 1500 of h1 is modified in one read of s1. s2 covers it with two reads, none modified,
+        so it has no row in its sites table: it must count as occupancy 0, not be left out."""
+        reads = coverage_reads([["s1", "r1", 1000, 1999, "h1"], ["s1", "r2", 1000, 1999, "h1"],
+                                ["s2", "r3", 1000, 1999, "h1"], ["s2", "r4", 1200, 1800, "h1"]])
+        sites = modified_sites([["s1", "h1", "m6A", 1500, 1]])
+        full = sites_in_all_samples(sites, reads).set_index("sampleID")
+        assert full.loc["s1", ["n_mod", "n_cov", "occupancy"]].tolist() == [1, 2, 0.5]
+        assert full.loc["s2", ["n_mod", "n_cov", "occupancy"]].tolist() == [0, 2, 0.0]
+
+    def test_reads_ending_before_or_starting_after_the_site_do_not_cover_it(self):
+        """Read ends are inclusive: r1 ends at 1500 and covers it, r2 ends at 1499 and r3 starts at 1501."""
+        reads = coverage_reads([["s1", "r1", 1000, 1500, "h1"], ["s1", "r2", 1000, 1499, "h1"],
+                                ["s1", "r3", 1501, 1999, "h1"]])
+        sites = modified_sites([["s1", "h1", "m6A", 1500, 1]])
+        assert sites_in_all_samples(sites, reads)["n_cov"].tolist() == [1]
+
+    def test_site_not_covered_in_a_sample_has_no_occupancy(self):
+        """s2 has no reads of h1: n_cov 0 and occupancy NaN, so the site is left out of the correlation."""
+        reads = coverage_reads([["s1", "r1", 1000, 1999, "h1"], ["s2", "r2", 5000, 5999, "h2"]])
+        sites = modified_sites([["s1", "h1", "m6A", 1500, 1]])
+        s2 = sites_in_all_samples(sites, reads).set_index("sampleID").loc["s2"]
+        assert s2["n_cov"] == 0
+        assert pd.isna(s2["occupancy"])
+
+    def test_each_type_is_counted_separately(self):
+        """m6A and m5C at the same position: a modified read of one type is not counted for the other."""
+        reads = coverage_reads([["s1", "r1", 1000, 1999, "h1"], ["s2", "r2", 1000, 1999, "h1"]])
+        sites = modified_sites([["s1", "h1", "m6A", 1500, 1], ["s2", "h1", "m5C", 1500, 1]])
+        full = sites_in_all_samples(sites, reads).set_index(["sampleID", "mod_type"])
+        assert full.loc[("s1", "m6A"), "n_mod"] == 1
+        assert full.loc[("s1", "m5C"), "n_mod"] == 0
+        assert full.loc[("s2", "m6A"), "n_mod"] == 0
+        assert full.loc[("s2", "m5C"), "n_mod"] == 1
+
+
+class TestPlotSampleCorrelation:
+    """Test suite for plot_sample_correlation."""
+
+    @staticmethod
+    def two_reads_per_sample(samples):
+        return coverage_reads([[s, f"{s}_r{i}", 1000, 1999, "h1"] for s in samples for i in (1, 2)])
+
+    def test_site_modified_in_one_sample_only_is_used(self):
+        """Position 1300 is only modified in s2: with occupancy 0 in s1 it is one of the three sites."""
+        reads = self.two_reads_per_sample(["s1", "s2"])
+        sites = modified_sites([["s1", "h1", "m6A", 1100, 1], ["s1", "h1", "m6A", 1200, 2],
+                                ["s2", "h1", "m6A", 1100, 2], ["s2", "h1", "m6A", 1200, 1],
+                                ["s2", "h1", "m6A", 1300, 2]])
+        fig = plot_sample_correlation(sites, reads, ["m6A"], min_cov=1)
+        try:
+            assert fig is not None
+            assert fig.axes[0].get_title() == "m6A (3 sites)"
+        finally:
+            plt.close(fig)
+
+    def test_sample_without_modified_sites_is_kept(self):
+        """s2 covers the sites of s1 but has no modification: it is a sample with occupancy 0 everywhere,
+        so the correlation is still drawn and s2 is in the heatmap."""
+        reads = self.two_reads_per_sample(["s1", "s2"])
+        sites = modified_sites([["s1", "h1", "m6A", 1100, 1], ["s1", "h1", "m6A", 1200, 2]])
+        fig = plot_sample_correlation(sites, reads, ["m6A"], min_cov=1)
+        try:
+            assert fig is not None
+            assert [label.get_text() for label in fig.axes[0].get_xticklabels()] == ["s1", "s2"]
+        finally:
+            plt.close(fig)
+
+    def test_one_sample(self):
+        reads = self.two_reads_per_sample(["s1"])
+        sites = modified_sites([["s1", "h1", "m6A", 1100, 1]])
+        assert plot_sample_correlation(sites, reads, ["m6A"], min_cov=1) is None
 
 
 class TestRunModsPlots:

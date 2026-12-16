@@ -19,9 +19,6 @@ from src.utilities.sqanti_reads_mods import (
 
 logger = logging.getLogger("test_mods")
 
-# Expected failure until the numeric codes are supported (issue 7 of the review of PR #646)
-NUMERIC_CODES = pytest.mark.xfail(reason="PR #646 issue 7: numeric modification codes are not recognised")
-
 SEQ = "ACGT" * 25  # 100 nt, an A every 4 bases starting at read position 0
 
 
@@ -80,14 +77,15 @@ def mods_args(out_dir, modtypes=("m6A",), prob=0.9):
 class TestModificationCodes:
     """m6A and m5C can be written with their letter (a, m) or their ChEBI number (21891, 27551)."""
 
-    @pytest.mark.parametrize("mm, expected", [("A+a,0;", "m6A"), pytest.param("A+21891,0;", "m6A", marks=NUMERIC_CODES),
-                                               ("C+m,0;", "m5C"), pytest.param("C+27551,0;", "m5C", marks=NUMERIC_CODES)])
+    @pytest.mark.parametrize("mm, expected", [("A+a,0;", "m6A"), ("A+21891,0;", "m6A"),
+                                               ("C+m,0;", "m5C"), ("C+27551,0;", "m5C"),
+                                               ("T+17802,0;", "pseU")])
     def test_check_uBAM_recognises_letter_and_number(self, tmp_path, mm, expected):
         ubam = tmp_path / "sample.bam"
         write_ubam(ubam, [{"name": "r1", "mm": mm}])
         assert check_uBAM(str(ubam), logger) == {expected}
 
-    @pytest.mark.parametrize("mm", ["A+a,0;", pytest.param("A+21891,0;", marks=NUMERIC_CODES)])
+    @pytest.mark.parametrize("mm", ["A+a,0;", "A+21891,0;"])
     def test_process_read_recognises_letter_and_number(self, tmp_path, mm):
         path = write_mods_bam(tmp_path, "s1", "s1", [{"name": "r1", "mm": mm, "start": 999}])
         with pysam.AlignmentFile(path) as bam:
@@ -139,17 +137,19 @@ class TestValidateMODS:
         args.__dict__.update(kwargs)
         return args
 
-    @pytest.mark.xfail(reason="PR #646 issue 6: --mod_prob 1 discards every call")
-    def test_threshold_of_one_is_reachable_or_rejected(self, tmp_path):
-        """The highest ML value (255) is 0.998, so --mod_prob 1 must either be rejected or still keep it."""
-        args = self.base_args(MODPROB=[1.0])
-        try:
-            validate_MODS(args, logger)
-        except SystemExit:
-            return
+    @pytest.mark.parametrize("prob", [1.0, 0.999, 0.4])
+    def test_threshold_out_of_range_is_rejected(self, prob, caplog):
+        """The highest ML value (255) is (255 + 0.5) / 256 = 0.998: a higher threshold would discard every call."""
+        with pytest.raises(SystemExit):
+            validate_MODS(self.base_args(MODPROB=[prob]), logger)
+        assert "between 0.5 and 0.998" in caplog.text
+
+    def test_highest_call_probability_is_reachable(self, tmp_path):
+        """--mod_prob 0.998 is accepted and still keeps a call with ML 255."""
+        validate_MODS(self.base_args(MODPROB=[0.998]), logger)
         path = write_mods_bam(tmp_path, "s1", "s1", [{"name": "r1", "start": 999}])
         with pysam.AlignmentFile(path) as bam:
-            row = process_read(next(bam.fetch()), mods_args(tmp_path, prob=1.0), logger)
+            row = process_read(next(bam.fetch()), mods_args(tmp_path, prob=0.998), logger)
         assert row["m6A_n_mod"] == 1
 
     def test_other_aligner_is_rejected(self, caplog):
@@ -165,6 +165,33 @@ class TestValidateMODS:
         with caplog.at_level(logging.WARNING):
             validate_MODS(args, logger)
         assert "--chunks is ignored" in caplog.text
+
+
+class TestProcessRead:
+    """Test suite for process_read."""
+
+    def read_row(self, tmp_path, **read_kwargs):
+        path = write_mods_bam(tmp_path, "s1", "s1", [{"name": "r1", "start": 999, **read_kwargs}])
+        with pysam.AlignmentFile(path) as bam:
+            return process_read(next(bam.fetch()), mods_args(tmp_path), logger)
+
+    def test_read_without_calls_above_threshold_keeps_its_row(self, tmp_path):
+        """A read without calls returns early, but still counts for the coverage."""
+        row = self.read_row(tmp_path, ml=(10,))
+        assert (row["read_start"], row["read_end"]) == (1000, 1099)
+        assert (row["m6A_n_mod"], row["m6A_positions"], row["m6A_probs"]) == (0, "", "")
+
+    def test_only_calls_above_threshold_are_kept(self, tmp_path):
+        """The first two As of the read (read positions 0 and 4): only the first passes 0.9."""
+        row = self.read_row(tmp_path, mm="A+a,0,0;", ml=(255, 10))
+        assert (row["m6A_n_mod"], row["m6A_positions"], row["m6A_probs"]) == (1, "1000", "0.998")
+
+    def test_requested_type_without_calls_in_the_read(self, tmp_path):
+        """m5C is requested but the read only has m6A tags."""
+        path = write_mods_bam(tmp_path, "s1", "s1", [{"name": "r1", "start": 999}])
+        with pysam.AlignmentFile(path) as bam:
+            row = process_read(next(bam.fetch()), mods_args(tmp_path, modtypes=("m6A", "m5C")), logger)
+        assert (row["m6A_n_mod"], row["m5C_n_mod"], row["m5C_positions"]) == (1, 0, "")
 
 
 class TestEmptySamples:
@@ -201,6 +228,15 @@ class TestGenModTsv:
                                           "m6A_positions", "m6A_probs", "m6A_n_mod",
                                           "m5C_positions", "m5C_probs", "m5C_n_mod"]
         assert table[["isoform", "read_start", "read_end", "m6A_n_mod", "m5C_n_mod"]].values.tolist() == [["r1", 1000, 1099, 1, 0]]
+
+    def test_rows_of_every_read_with_unix_line_endings(self, tmp_path):
+        """Reads with and without calls get a row each, and the table is written with \\n, as pandas did."""
+        write_mods_bam(tmp_path, "s1", "s1", [{"name": "r1", "start": 999}, {"name": "r2", "ml": (10,), "start": 2000}])
+        out = gen_mod_tsv(mods_args(tmp_path), "s1", "s1", logger)
+        with open(out, "rb") as f:
+            assert b"\r" not in f.read()
+        table = pd.read_csv(out, sep="\t")
+        assert table[["isoform", "m6A_n_mod"]].values.tolist() == [["r1", 1], ["r2", 0]]
 
     def test_sample_without_reads_keeps_the_header(self, tmp_path, caplog):
         write_mods_bam(tmp_path, "s1", "s1", [])
