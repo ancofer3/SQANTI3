@@ -13,7 +13,8 @@ sys.path.insert(0, main_path)
 
 from src.utilities import sqanti_reads_mods_plots as mods_plots
 from src.utilities.sqanti_reads_mods_plots import (
-    add_ujc_positions, plot_sample_correlation, run_mods_plots, sites_in_all_samples
+    add_ujc_positions, plot_dist_3p, plot_metagene, plot_sample_correlation, run_mods_plots,
+    sites_in_all_samples
 )
 
 
@@ -53,6 +54,65 @@ class TestAddUjcPositions:
         # 1000 nt is the longest read; a larger model means the two fragments were joined
         assert placed["ujc_length"].iloc[0] <= 1000
         assert placed["dist_3p"].iloc[0] <= 499
+
+
+class TestMonoexonLeftOut:
+    """Until monoexon reads are grouped by overlap (issue 1 of the review of PR #646), the metagene and the
+    distance to the 3' end leave monoexon UJCs out, and so does the read coverage of the metagene."""
+
+    MULTIEXON = "chr1_+_1100_1999"
+    MONOEXON = "chr1_+_monoexon_ENST0002_full-splice_match"
+
+    def test_monoexon_reads_are_not_part_of_the_coverage(self):
+        """The multiexon read covers its whole UJC. The second monoexon read covers half of its UJC, so it
+        would lower the second half of the coverage if monoexon reads were counted."""
+        reads = reads_table([["s1", "r1", 1000, 2099, "+", self.MULTIEXON, "h1"],
+                             ["s1", "r2", 5000, 5999, "+", self.MONOEXON, "h2"],
+                             ["s1", "r3", 5000, 5499, "+", self.MONOEXON, "h2"]])
+        sites = sites_table([["s1", "h1", "m6A", 2009]])
+        _, coverage, _ = add_ujc_positions(sites, reads)
+        assert coverage["read_fraction"].tolist() == pytest.approx([1.0] * len(coverage))
+
+    def test_monoexon_sites_still_get_a_position(self):
+        """The sites of monoexon UJCs keep their columns: only the two plots leave them out."""
+        reads = reads_table([["s1", "r1", 5000, 5999, "+", self.MONOEXON, "h2"]])
+        sites = sites_table([["s1", "h2", "m6A", 5499]])
+        placed, _, _ = add_ujc_positions(sites, reads)
+        assert placed[["tx_pos", "ujc_length", "dist_3p"]].values.tolist() == [[499, 1000, 500]]
+
+    @staticmethod
+    def placed_sites():
+        """A site of a multiexon UJC near the 5' end and one of a monoexon UJC near the 3' end."""
+        return pd.DataFrame([["s1", "m6A", 2, 10.0, 950, 20, 10, 0.5],
+                             ["s1", "m6A", 1, 90.0, 50, 20, 10, 0.5]],
+                            columns=["sampleID", "mod_type", "exons", "rel_pos", "dist_3p",
+                                     "n_cov", "n_mod", "occupancy"])
+
+    @staticmethod
+    def data_points(ax):
+        """x values of the lines with data of an axis (legend handles have none)."""
+        return sorted(x for line in ax.lines for x in line.get_xdata())
+
+    @pytest.mark.parametrize("multiexon_only, n_points", [(False, 2), (True, 1)])
+    def test_metagene(self, multiexon_only, n_points):
+        coverage = pd.DataFrame({"sampleID": "s1", "rel_pos": [25.0, 75.0], "read_fraction": [1.0, 1.0]})
+        fig = plot_metagene(self.placed_sites(), coverage, ["m6A"], min_cov=1, multiexon_only=multiexon_only)
+        try:
+            # First row: share of the sites of the type in each bin, a point per bin with sites
+            assert len(self.data_points(fig.axes[0])) == n_points
+            assert fig._suptitle.get_text().endswith("(multiexonic UJCs)") == multiexon_only
+        finally:
+            plt.close(fig)
+
+    @pytest.mark.parametrize("multiexon_only, n_points", [(False, 2), (True, 1)])
+    def test_dist_3p(self, multiexon_only, n_points):
+        fig = plot_dist_3p(self.placed_sites(), ["m6A"], min_cov=1, multiexon_only=multiexon_only)
+        try:
+            # First row: number of sites in each bin of distance to the 3' end
+            assert len(self.data_points(fig.axes[0])) == n_points
+            assert fig._suptitle.get_text().endswith("(multiexonic UJCs)") == multiexon_only
+        finally:
+            plt.close(fig)
 
 
 def coverage_reads(rows):

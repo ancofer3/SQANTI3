@@ -90,6 +90,26 @@ Fastq files are named {file_acc}\*.fastq (e.g. ENCFF003QZT_PB.fastq) and are sto
 
 As in _fast_ mode, you can add extra design columns (e.g. `platform`, `age`) and pass `--factor <column>` to facet the plots, and `--report {pdf,html,both}` to choose the report format.
 
+### SQANTI-reads modifications mode (`--mods`)
+With `--mods`, SQANTI-reads takes unaligned BAM files (uBAM) with RNA modification calls, such as the output of Dorado for direct RNA, and reports the modifications of every read and of every unique junction chain (UJC). The input is the same design CSV file as in _simple_ mode, where **file_acc** is the name of the uBAM of each sample. The uBAM must be in `-i/--raw_data_dir`, named `<file_acc>.bam` (a single file starting with `<file_acc>` is also accepted). The reference genome fasta and the reference annotation gtf are required.
+
+For every sample, SQANTI-reads:
+
+- Checks that the BAM is unaligned, that its first 1000 reads have modification calls (MM/ML tags) and that the requested modification types are among them.
+- Converts the uBAM to FASTQ keeping the MM/ML tags (`samtools fastq -T MM,ML`) and aligns it with minimap2 (`-ax splice --secondary=no -C5 -uf -y -Y -G 2000000`).
+- Runs SQANTI3-QC on that alignment and computes the UJCs, as in _simple_ mode.
+- Writes the modification calls of every primary alignment that pass the probability threshold, in genomic coordinates (see [Modification outputs](#modification-outputs---mods)).
+- Collapses the calls to UJC level: for every modified position of a UJC, the number of reads modified there (`n_mod`), the number of reads of the UJC that cover it (`n_cov`) and the occupancy (`n_mod / n_cov`).
+
+Supported modifications are m6A, m5C, inosine, pseudouridine (pseU) and the 2'-O-methylations 2OmeA, 2OmeC, 2OmeG and 2OmeU. They can be written in the MM tag with their letter (`a`, `m`) or their ChEBI number. `--mod_types` selects the types to analyse (by default, all the types found in the uBAMs) and `--mod_prob` the minimum probability of a call (0.9 by default; one value for all the types or one per type). The probability of a call is `(ML + 0.5) / 256`, so the highest possible value is 0.998, and thresholds have to be between 0.5 and 0.998.
+
+```
+sqanti3_reads.py --mods --design design.csv -i uBAM_dir/ --refGTF annotation.gtf --refFasta genome.fasta \
+    --mod_types m6A pseU inosine --mod_prob 0.9 -o output_dir -p my_run
+```
+
+The modifications mode always aligns with minimap2, so it stops if another aligner is requested with `--aligner_choice`, and it cannot be run in _fast_ mode (`--sqanti_dirs`) or with `--skip_hash`. `--chunks` is ignored, because the reads are aligned once before QC.
+
 ## Getting ready
 
 Before running SQANTI-reads, you will need to:
@@ -207,6 +227,15 @@ Performance options:
                         parallel QC job still uses --cpus alignment threads, so
                         peak cores ~= jobs*cpus. Default: 1 (serial)
 
+Modification options:
+  --mods                Activate uBAM analysis mode
+  --mod_types MODTYPES [MODTYPES ...]
+                        Modifications to inspect in the uBAM
+  --mod_prob MODPROB [MODPROB ...]
+                        Probabilities assigned for each modification. If a
+                        single value is given, it will be the global
+                        probability used for every modification type
+
 Optional arguments:
   --verbose             If verbose is run, it will print all steps, by default
                         it is FALSE
@@ -304,6 +333,29 @@ A further set of **between-sample / fuzziness comparison views** reads *across* 
 A final **transcript-divergency** section reports TD (transcript divergency; Monzó, Frankish & Conesa 2025, *Genome Research*) — the stochastic population of RNA molecules that diverge from a sample's condition-defining transcriptional state, distinct from transcriptional noise and from alternative splicing. As an operational proxy (the paper proposes no closed formula), for each annotated gene it computes **TD = (NIC + NNC) / (FSM + NIC + NNC)** — the fraction of the gene's high-confidence reads coming from novel isoforms rather than the reference-matching (FSM) isoform — over genes with at least `transcript_divergency.min_gene_reads` (default 10) such reads. The section shows the **mean per-gene TD per sample** in cohort context, the **per-gene TD distribution** per sample, and, **when faceted, one per-gene TD-difference histogram per group pair** (reads pooled within each group per gene; genes higher in each group shown either side of zero, à la the reference study). It is descriptive only — TD feeds no QC flag or scorecard, and elevated TD may reflect genuine biology (e.g. cellular stress) or residual technical artefact, which the proxy alone cannot separate.
 
 When the matching evidence was supplied to SQANTI3, a set of **orthogonal-support views** puts each sample's independent end/junction confirmation in cohort context (per-sample bar vs. cohort median; each omitted when its evidence is absent): **CAGE 5'-end support** — % of reads whose 5' end falls inside a CAGE peak (needs `--CAGE_peak`); **polyA 3'-end support** — % of reads whose 3' end sits at a polyA site (needs `--polyA_peak` / `--polyA_motif_list`); and **short-read support** — median short-read TSS ratio and % of junctions with short-read coverage (needs `--short_reads` / `--coverage`). These are cohort-relative comparisons, not absolute pass/fail: a sample below its peers has less independently-supported ends/junctions, worth a look. When any of these evidence types was **not** provided, the report closes with a short, non-judgemental **optional-support note** naming the missing type(s) and the SQANTI3 flag(s) that would add them — the report is complete without them, and none are required to interpret the QC results.
+
+### Modification outputs (`--mods`)
+
+With `--mods`, these files are written to the folder of each sample (`<output>/<file_acc>/`). Positions are genomic and 1-based, and only the calls with a probability at or above `--mod_prob` are kept. A read can have at most one call of each type at each position.
+
+- `<sampleID>_mods_reads.fastq`, `<sampleID>_mods.bam` and `.bai`: the reads of the uBAM with their MM/ML tags, and their alignment sorted and indexed.
+- `<sampleID>_modifications.tsv`: one row per primary alignment, with `isoform`, `read_length`, `read_start`, `read_end`, `chrom` and `strand`, and three columns per modification type: `<mod>_positions` and `<mod>_probs` (the positions and probabilities of its calls, separated by `_`) and `<mod>_n_mod` (the number of calls). Reads whose MM/ML tags do not match their sequence are left out, with a warning that gives how many they were.
+- `<sampleID>_reads_mods_classification.txt`: the reads classification with the columns of the previous table added (`read_start`, `read_end` and the three columns of each type). Reads without a primary alignment have these columns empty.
+- `<sampleID>_ujc_mod_sites.tsv`: one row per modified position of a UJC: `jxnHash`, `chrom`, `strand`, `mod_type`, `mod_pos`, `n_mod` (reads of the UJC modified at the position), `mean_prob` (mean probability of those calls), `n_reads_ujc` (reads of the UJC), `n_cov` (reads of the UJC that cover the position) and `occupancy` (`n_mod / n_cov`). Positions covered by the UJC but not modified in any of its reads have no row.
+- `<sampleID>_ujc_modifications.tsv`: the same information with one row per UJC: for each type, `ujc_<mod>_positions`, `ujc_<mod>_occupancy`, `ujc_<mod>_n_mod` and `ujc_<mod>_n_cov` (values separated by `_`, in the same order), and `n_reads_ujc`.
+
+The processed design file gets two more columns, `mod_classification_file` and `ujc_mod_sites_file`, with the paths of the last two files. All the samples are then summarised in `<prefix>_mods_plots.pdf`, one figure per page and one colour per sample or per modification type. Occupancy plots use the sites with `n_cov` ≥ 20 and `n_mod` ≥ 2:
+
+| Figure | What it shows |
+| --- | --- |
+| Structural category: % of reads, calls per kb, occupancy | For each SQANTI3 category, the % of reads with at least one call, the mean calls per kb of read and the occupancy of the sites |
+| Number of exons: % of reads, calls per kb, occupancy | The same, by number of exons of the read |
+| Junction density and occupancy | By distance (up to 100 nt) to the nearest exon-exon junction, upstream (donor side) and downstream (acceptor side): modified sites per exonic position available at that distance, relative to the mean of the window (all sites), and mean occupancy of the sites |
+| Metagene | Share of the sites of each type, mean occupancy and fraction of reads that cover each 1% of the UJC, from 5' to 3' |
+| Distance to the 3' end | Number of sites and mean occupancy by distance to the 3' end of the UJC, more stable than the metagene in direct RNA, where 5' ends vary more |
+| Correlation between samples | Spearman correlation of the occupancy between every pair of samples (one heatmap per type), for the sites modified in at least one sample and covered by at least 20 reads in all of them. A sample that covers a site without modifying it counts with occupancy 0 |
+
+The metagene and the distance to the 3' end use only multi-exon UJCs. Mono-exon reads that match a reference transcript share one UJC even when they come from different exons of the transcript, so their positions along the UJC are not reliable. The correlation between samples is skipped with a single sample.
 
 ### Configurable thresholds
 

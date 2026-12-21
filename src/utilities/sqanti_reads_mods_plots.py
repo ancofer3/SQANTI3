@@ -447,29 +447,44 @@ def plot_dist_3p(sites, modtypes, max_nt=3000, bin_nt=100, min_cov=10,
     fig.tight_layout()
     return fig
 
-def sites_in_all_samples(sites, reads):
+def sites_in_all_samples(sites, reads, min_cov=0):
     '''Every site modified in at least one sample, with its coverage, modified reads and occupancy in every
-    sample. A sample that covers the site without modifying it gets n_mod = 0 and occupancy 0 instead of
-    having no row; a sample whose reads do not cover it gets n_cov = 0 and no occupancy (NaN)'''
+    sample. A sample that covers the site without modifying it gets n_mod = 0 and occupancy 0.
+    A sample whose reads do not cover it gets n_cov = 0 and no occupancy (NaN)'''
     site_cols = ["jxnHash", "mod_type", "mod_pos"]
+    # Candidate sites: modified in at least one sample and covered by at least min_cov reads where modified
+    if min_cov > 0:
+        candidates = sites.groupby(site_cols, as_index=False, observed=True)["n_cov"].min()
+        candidates = candidates.loc[candidates["n_cov"] >= min_cov, site_cols]
+    else:
+        candidates = sites[site_cols].drop_duplicates()
     samples = pd.DataFrame({"sampleID": reads["sampleID"].unique()})
-    # One row per candidate site and sample
-    grid = sites[site_cols].drop_duplicates().merge(samples, how="cross")
-    # Sorted read starts and ends of each UJC in each sample, to count the reads covering a position
-    spans = reads.groupby(["sampleID", "jxnHash"]).agg(starts=("read_start", lambda s: sorted(s)),
-                                                       ends=("read_end", lambda s: sorted(s)))
-    grid = grid.join(spans, on=["sampleID", "jxnHash"])
-    has_reads = grid["starts"].notna()
-    grid["n_cov"] = 0
-    # Reads with start <= p minus reads with end < p, as in ujc_mod_sites
-    grid.loc[has_reads, "n_cov"] = [np.searchsorted(st, p, side="right") - np.searchsorted(en, p, side="left")
-                                    for st, en, p in zip(grid.loc[has_reads, "starts"], grid.loc[has_reads, "ends"],
-                                                         grid.loc[has_reads, "mod_pos"])]
-    n_mod = sites.set_index(["sampleID"] + site_cols)["n_mod"]
+    # Cross merge is the "product" of the two tables, every site with every sample
+    grid = candidates.merge(samples, how="cross")
+    # We ennumerate each UJC/sample pair with an int code to speed up computation
+    read_codes, ujcs = pd.factorize(pd.MultiIndex.from_arrays([reads["sampleID"], reads["jxnHash"]]))
+    # We get each position in the grid with the same code, -1 if the UJC is not present in the sample
+    grid_codes = ujcs.get_indexer(pd.MultiIndex.from_arrays([grid["sampleID"], grid["jxnHash"]]))
+    # Read and site positions are below 2**32, so (UJC code, position) fits in one sortable int64:
+    # We multiply the UJC code by 2**32 and add the position (trick to sort by UJC and then by position)
+    span = np.int64(2 ** 32)
+    base = read_codes.astype(np.int64) * span
+    starts = np.sort(base + reads["read_start"].to_numpy(dtype=np.int64))
+    ends = np.sort(base + reads["read_end"].to_numpy(dtype=np.int64))
+    
+    grid_base = grid_codes.astype(np.int64) * span
+    query = grid_base + grid["mod_pos"].to_numpy(dtype=np.int64)
+    # Reads covering p = reads of the UJC with start <= p - reads of the UJC with end < p, as in ujc_mod_sites.
+    # The second searchsorted of each line finds where the reads of the UJC begin, so other UJCs do not count
+    n_start = np.searchsorted(starts, query, side="right") - np.searchsorted(starts, grid_base, side="left")
+    n_end = np.searchsorted(ends, query, side="left") - np.searchsorted(ends, grid_base, side="left")
+    grid["n_cov"] = np.where(grid_codes >= 0, n_start - n_end, 0)
+    # A UJC can have one row per strand at a position: their modified reads are added up
+    n_mod = sites.groupby(["sampleID"] + site_cols, observed=True)["n_mod"].sum()
     grid = grid.join(n_mod, on=["sampleID"] + site_cols)
     grid["n_mod"] = grid["n_mod"].fillna(0).astype(int)
     grid["occupancy"] = grid["n_mod"] / grid["n_cov"].where(grid["n_cov"] > 0)
-    return grid.drop(columns=["starts", "ends"])
+    return grid
 
 def plot_sample_correlation(sites, reads, modtypes, min_cov=10):
     '''Spearman correlation of the occupancy of the sites modified in at least one sample and covered by
@@ -479,7 +494,7 @@ def plot_sample_correlation(sites, reads, modtypes, min_cov=10):
         reads_logger.info("Only one sample, the correlation between samples needs at least two")
         return None
     site_cols = ["jxnHash", "mod_type", "mod_pos"]
-    full = sites_in_all_samples(sites, reads)
+    full = sites_in_all_samples(sites, reads, min_cov=min_cov)
     # Sites covered in every sample, modified or not
     covered = full[full.groupby(site_cols)["n_cov"].transform("min") >= min_cov]
     occ = covered.pivot(index=site_cols, columns="sampleID", values="occupancy")
