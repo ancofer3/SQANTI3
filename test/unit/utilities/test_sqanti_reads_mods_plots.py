@@ -174,9 +174,10 @@ class TestPlotSampleCorrelation:
     def test_site_modified_in_one_sample_only_is_used(self):
         """Position 1300 is only modified in s2: with occupancy 0 in s1 it is one of the three sites."""
         reads = self.two_reads_per_sample(["s1", "s2"])
+        # Both reads of each sample cover every site
         sites = modified_sites([["s1", "h1", "m6A", 1100, 1], ["s1", "h1", "m6A", 1200, 2],
                                 ["s2", "h1", "m6A", 1100, 2], ["s2", "h1", "m6A", 1200, 1],
-                                ["s2", "h1", "m6A", 1300, 2]])
+                                ["s2", "h1", "m6A", 1300, 2]]).assign(n_cov=2)
         fig = plot_sample_correlation(sites, reads, ["m6A"], min_cov=1)
         try:
             assert fig is not None
@@ -188,7 +189,7 @@ class TestPlotSampleCorrelation:
         """s2 covers the sites of s1 but has no modification: it is a sample with occupancy 0 everywhere,
         so the correlation is still drawn and s2 is in the heatmap."""
         reads = self.two_reads_per_sample(["s1", "s2"])
-        sites = modified_sites([["s1", "h1", "m6A", 1100, 1], ["s1", "h1", "m6A", 1200, 2]])
+        sites = modified_sites([["s1", "h1", "m6A", 1100, 1], ["s1", "h1", "m6A", 1200, 2]]).assign(n_cov=2)
         fig = plot_sample_correlation(sites, reads, ["m6A"], min_cov=1)
         try:
             assert fig is not None
@@ -198,7 +199,7 @@ class TestPlotSampleCorrelation:
 
     def test_one_sample(self):
         reads = self.two_reads_per_sample(["s1"])
-        sites = modified_sites([["s1", "h1", "m6A", 1100, 1]])
+        sites = modified_sites([["s1", "h1", "m6A", 1100, 1]]).assign(n_cov=2)
         assert plot_sample_correlation(sites, reads, ["m6A"], min_cov=1) is None
 
 
